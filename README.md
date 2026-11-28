@@ -26,6 +26,18 @@ Rules the plugin enforces itself, for server code as well as for clients:
 
 Everything else is the host's call, and every host hook fails closed. With no hooks, nobody can make a group or invite anyone.
 
+## On its own, and with others
+
+**On its own:** Sharing needs only Payload, a database with transactions, your `refuseMember` and your access hooks. It keeps its settings on `config.custom.sharing` and doesn't depend on any other plugin.
+
+**Needs:** Payload `^3.80.0` as a peer dependency. No other EXTANT APE plugin is required.
+
+**Works with:**
+- **Organizations:** set `memberTypes: ['organizations']`, and write `identities` and `peopleOf` from that plugin's members, so an organization can join a group and the veto is asked for each person behind it.
+- **Age Gate or Guardians:** `refuseMember` can keep minors out of every group kind but family, using Age Gate's `isMinor` or the `isMinor` you give Guardians. Your site wires it.
+
+**Color Theory:** none needed. It has no screens of its own, and its collections use Payload's standard admin, which takes Color Theory's admin colors when its `applyToAdmin` option is on.
+
 ## Install and set up
 
 ```
