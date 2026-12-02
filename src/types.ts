@@ -3,6 +3,7 @@ import type { Payload, PayloadRequest, Where } from 'payload'
 export const GROUPS = 'share-groups'
 export const MEMBERS = 'share-members'
 export const EVENTS = 'share-member-events'
+export const ERASURES = 'share-erasures'
 
 export type Role = 'owner' | 'manager' | 'viewer'
 export type MemberStatus = 'invited' | 'active' | 'removed'
@@ -22,6 +23,52 @@ export type ResolvedSharing = {
   peopleOf?: SharingOptions['peopleOf']
   /** False only when the host passed `allowWithoutTransactions`. */
   needsTransactions: boolean
+  /** Set when the host configured erasure: the one object that may erase, and the user that stands in for erased people. */
+  erasure: { eraser: SharingEraser; placeholder: MemberRef } | null
+  /** True unless the host passed `cacheMemberships: false`. */
+  cacheMemberships: boolean
+  onOwnerChange?: SharingOptions['onOwnerChange']
+}
+
+export type EraseArgs = {
+  req: PayloadRequest
+  /** The user to erase. `relationTo` must be the users collection. */
+  member: MemberRef
+  /**
+   * The host's own reference for this erasure request, such as a ticket id. 1 to 200 characters, letters, digits, `-`, `_`
+   * and `:` only. Stored on the erasure record, so it must not contain an email, a name or anything else that identifies the
+   * person. The same `requestId` never erases twice.
+   */
+  requestId: string
+}
+
+export type EraseResult = {
+  /** The id of the `share-erasures` record. */
+  erasureId: string | number
+  /** True when a record with this `requestId` already existed, and nothing was changed. */
+  repeated: boolean
+  /** Membership rows changed (as `member`, `invitedBy`, `removedBy` or in `vetoedPeople`). */
+  memberships: number
+  /** Membership rows this call ended (status set to removed). */
+  ended: number
+  /** History rows changed or written. */
+  events: number
+}
+
+export type SharingEraser = { erase(args: EraseArgs): Promise<EraseResult> }
+
+export type OwnerChangeEvent = {
+  req: PayloadRequest
+  group: { id: string | number; kind: string }
+  /** Who became an active Owner. */
+  added: MemberRef[]
+  /** Who stopped being an active Owner. For an erasure, the placeholder stands in. */
+  removed: MemberRef[]
+  /** Every active Owner after the change, read in the same transaction. */
+  owners: MemberRef[]
+  cause: 'found' | 'accept' | 'change-level' | 'remove' | 'erase' | 'expire'
+  /** The signed-in user's id, or null for server code. */
+  by: string | number | null
 }
 
 export type ShareGroup = {
@@ -43,6 +90,8 @@ export type ShareMember = {
   removedAt?: string | null
   removedBy?: string | number | null
   notes?: string | null
+  /** After this moment the membership gives nothing. Absent or null means no expiry. */
+  expiresAt?: string | null
 }
 
 type User = { id: string | number; collection?: string } & Record<string, unknown>
@@ -77,7 +126,7 @@ export type RefuseArgs = {
   subject: Record<string, unknown> & { id: string | number }
   ref: MemberRef
   level: string
-  action: 'invite' | 'accept' | 'change-level'
+  action: 'invite' | 'accept' | 'change-level' | 'recheck'
   /** The signed-in user making the change, or null for server code. */
   actor: ({ id: string | number } & Record<string, unknown>) | null
   /**
@@ -85,12 +134,33 @@ export type RefuseArgs = {
    * `peopleOf` lists behind it, with `subject` the person and `via` the organization.
    */
   via?: MemberRef
+  /** The group's kind, the same value as `group.kind`, checked against the configured kinds. */
+  kind: string
+  /**
+   * Every invited and active membership of the group as it stands in this transaction, before this change. Removed rows
+   * are not included. An organization is listed as the organization; the people behind it are not expanded, and its
+   * left-out list is not included. Frozen.
+   */
+  members: ReadonlyArray<VetoMember>
+  /** The row being judged, or null when the change creates it (founding, or an invitation from server code). */
+  membershipId: string | number | null
 }
+
+/** A live membership of the group, as the veto sees it. Frozen. */
+export type VetoMember = Readonly<{
+  /** The membership row id. */
+  id: string | number
+  member: Readonly<MemberRef>
+  /** The stored level value. */
+  level: string
+  role: Role
+  status: 'invited' | 'active'
+}>
 
 export type RefuseMember = (args: RefuseArgs) => string | null | undefined | Promise<string | null | undefined>
 
 export type AuditEvent = {
-  event: 'invite' | 'accept' | 'change-level' | 'remove'
+  event: 'invite' | 'accept' | 'change-level' | 'remove' | 'expire'
   phase: 'before' | 'after'
   membership: ShareMember
   /** The membership as it was. Absent for an invitation. */
@@ -137,6 +207,8 @@ export type SharingOptions = {
   canRemove?: Check<MemberArgs>
   /** Who may accept an invitation for an organization member. A user member can only be accepted by that user, never on their behalf. Default: nobody. */
   canAccept?: Check<MemberArgs>
+  /** Who may change a membership's expiry. Default: whoever `canChangeLevel` allows. Only an exact `true` counts. */
+  canChangeExpiry?: Check<MemberArgs>
   /**
    * Who may read memberships. Default: your own, every row in groups where you are an Owner or Manager, and only the
    * Owners and Managers of groups where you are a Viewer. Those rules always apply. A `where` you return is ORed with them
@@ -167,6 +239,18 @@ export type SharingOptions = {
    * last-Owner check, and a change can be saved without its history row. Default false.
    */
   allowWithoutTransactions?: boolean
+  /**
+   * Called inside the same transaction whenever a group's set of active Owners changes (founding, accepting at Owner level,
+   * a level change to or from Owner, removal, expiry, erasure). A throw or a rejection refuses the change, which is rolled back.
+   */
+  onOwnerChange?: (event: OwnerChangeEvent) => void | Promise<void>
+  /**
+   * Erasure of one user's identity. `eraser` is the object `sharingEraser()` returned; only that object can erase.
+   * `placeholder` is a user document that stands in for every erased user. Exactly `false` or absent means off.
+   */
+  erasure?: { eraser: SharingEraser; placeholder: { relationTo: string; value: string | number } } | false
+  /** Keep a signed-in user's memberships for the rest of one request (at most 10 seconds). Default true. */
+  cacheMemberships?: boolean
   /** The admin group the collections sit in. Default `Sharing`. */
   adminGroup?: string
 }

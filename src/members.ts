@@ -1,7 +1,9 @@
 import { Forbidden, type CollectionConfig, type PayloadRequest, type Where } from 'payload'
 
 import { asRef, asText, checkIncoming, exactlyTrue, needTransaction, refuse, storedAsJudged } from './groups.js'
-import { idOf, identitiesOf, refOf, roleIn, roleOf, sameRef, signedIn, whereRefs, groupIdsFor } from './helpers.js'
+import { expiring } from './expiring.js'
+import { clearMemberships, idOf, identitiesOf, notExpired, refOf, roleIn, roleOf, sameRef, signedIn, whereRefs, groupIdsFor } from './helpers.js'
+import { ownerChanged } from './owners.js'
 import {
   EVENTS,
   GROUPS,
@@ -9,6 +11,7 @@ import {
   type AuditEvent,
   type AuditHook,
   type RefuseArgs,
+  type RefuseMember,
   type MemberArgs,
   type MemberRef,
   type MemberStatus,
@@ -17,11 +20,27 @@ import {
   type ShareGroup,
   type ShareMember,
   type SharingOptions,
+  type VetoMember,
 } from './types.js'
 
 const GENERAL = 'This person can’t be added to this group.'
 const LIVE: MemberStatus[] = ['invited', 'active']
 type GroupDoc = ShareGroup & { id: string | number }
+
+/** A time given as a date, an ISO string or a number, in milliseconds, or NaN when it isn't one. */
+export const toTime = (v: unknown): number => (v instanceof Date ? v.getTime() : typeof v === 'string' || typeof v === 'number' ? new Date(v).getTime() : Number.NaN)
+const sameTime = (a: unknown, b: unknown) => {
+  const x = a === null || a === undefined ? null : toTime(a)
+  const y = b === null || b === undefined ? null : toTime(b)
+  return x === y
+}
+
+/** What the lifecycle helpers (recheck) need from inside the collection: the plugin's own veto round and group loader. */
+export type Internals = {
+  loadGroup: (req: PayloadRequest, id: unknown) => Promise<GroupDoc | null>
+  recheck: (req: PayloadRequest, group: GroupDoc, ref: MemberRef, level: string, membershipId: string | number) => Promise<{ organizationRefused: boolean; left: string[] }>
+}
+export const internals = new WeakMap<ResolvedSharing, Internals>()
 
 // The left-out list is private to the plugin: it names people the veto refused, so it never goes to the host's audit hooks or hooks' arguments.
 const normalize = (doc: Record<string, unknown>): ShareMember => ({
@@ -105,22 +124,25 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
    * The host's veto. Only `null` or nothing goes ahead. With `quiet`, a person behind an organization who is refused is left out
    * instead of stopping the organization: their ids come back, and the reason is never kept or shown.
    */
-  async function vetoed(req: PayloadRequest, group: GroupDoc, ref: MemberRef, level: string, action: 'invite' | 'accept' | 'change-level', quiet = false): Promise<string[]> {
+  async function vetoed(
+    req: PayloadRequest,
+    group: GroupDoc,
+    ref: MemberRef,
+    level: string,
+    action: 'invite' | 'accept' | 'change-level',
+    quiet = false,
+    membershipId: string | number | null = null,
+  ): Promise<string[]> {
     const veto = opts.refuseMember
     const left: string[] = []
     if (!veto) return left
     const actor = signedIn(req, s) as RefuseArgs['actor']
+    // Read once per round and handed, frozen, to every call below. If it can't be read in full, the veto isn't asked and the change is refused.
+    const members = await liveMembers(req, group)
+    const kind = group.kind
     const ask1 = async (target: MemberRef, via?: MemberRef) => {
-      const subject = await req.payload.findByID({ collection: target.relationTo as never, id: target.value, depth: 0, overrideAccess: true, req }).catch(() => null)
-      if (!subject) throw refuse(GENERAL)
-      let why: unknown
-      try {
-        why = await veto({ req, group, subject: subject as never, ref: target, level, action, actor, via })
-      } catch {
-        throw refuse(GENERAL)
-      }
-      if (why === null || why === undefined) return
-      throw refuse(typeof why === 'string' && why.trim() ? why : GENERAL)
+      const reason = await askVeto(veto, req, group, target, level, action, actor, members, kind, membershipId, via)
+      if (reason !== null) throw refuse(reason)
     }
     await ask1(ref)
     // An organization isn't one person: ask for each person behind it too, so the veto can't be walked around.
@@ -146,6 +168,125 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
       }
     }
     return left
+  }
+
+  /** One call of the host's veto. Null to go ahead, or the reason to refuse. A throw, a missing subject or a non-answer refuses with the general reason. */
+  async function askVeto(
+    veto: RefuseMember,
+    req: PayloadRequest,
+    group: GroupDoc,
+    target: MemberRef,
+    level: string,
+    action: RefuseArgs['action'],
+    actor: RefuseArgs['actor'],
+    members: ReadonlyArray<VetoMember>,
+    kind: string,
+    membershipId: string | number | null,
+    via?: MemberRef,
+  ): Promise<string | null> {
+    // `find`, not `findByID`: a missing record (a deleted organization) must come back empty, because Payload ends the caller's
+    // transaction when `findByID` throws, and the rest of a recheck job would run without one.
+    const subject = (
+      await req.payload
+        .find({ collection: target.relationTo as never, where: { id: { equals: target.value } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req })
+        .catch(() => null)
+    )?.docs?.[0]
+    if (!subject) throw refuse(GENERAL)
+    let why: unknown
+    try {
+      why = await veto({ req, group, subject: subject as never, ref: target, level, action, actor, via, kind, members, membershipId })
+    } catch {
+      throw refuse(GENERAL)
+    }
+    if (why === null || why === undefined) return null
+    return typeof why === 'string' && why.trim() ? why : GENERAL
+  }
+
+  /**
+   * The veto asked again for a row an organization already holds: once for the organization, then for each person `peopleOf`
+   * lists now. Nothing is written here. A broken `peopleOf`, an organization veto that throws, or a list that can't be read throws,
+   * so the caller changes nothing. A person whose veto refuses or throws is returned as left out.
+   */
+  async function recheck(req: PayloadRequest, group: GroupDoc, org: MemberRef, level: string, membershipId: string | number) {
+    const veto = opts.refuseMember
+    if (!veto) return { organizationRefused: false, left: [] as string[] }
+    const actor = signedIn(req, s) as RefuseArgs['actor']
+    const members = await liveMembers(req, group)
+    const kind = group.kind
+    if ((await askVeto(veto, req, group, org, level, 'recheck', actor, members, kind, membershipId)) !== null) return { organizationRefused: true, left: [] as string[] }
+    const left: string[] = []
+    if (typeof opts.peopleOf === 'function') {
+      let people: unknown
+      try {
+        people = await opts.peopleOf({ req, organization: org })
+      } catch {
+        throw refuse(GENERAL)
+      }
+      if (!Array.isArray(people)) throw refuse(GENERAL)
+      for (const raw of people) {
+        const person = refOf(raw)
+        if (!person || person.relationTo !== s.users) throw refuse(GENERAL)
+        try {
+          if ((await askVeto(veto, req, group, person, level, 'recheck', actor, members, kind, membershipId, org)) !== null) left.push(String(person.value))
+        } catch {
+          left.push(String(person.value))
+        }
+      }
+    }
+    return { organizationRefused: false, left }
+  }
+  internals.set(s, { loadGroup, recheck })
+
+  /**
+   * Every invited and active membership of the group that hasn't expired, frozen. An expired row gives no access, so it can't satisfy a rule such as a guardian being present. Fails closed: a group kind that isn't configured, a read that
+   * throws, or any row the plugin can't read in full refuses the change, and the veto never sees a partial list.
+   */
+  async function liveMembers(req: PayloadRequest, group: GroupDoc): Promise<ReadonlyArray<VetoMember>> {
+    if (!kindKnown(group)) throw refuse(GENERAL)
+    let docs: unknown
+    try {
+      docs = (
+        await req.payload.find({
+          collection: MEMBERS as never,
+          where: { and: [{ group: { equals: group.id } }, { status: { in: LIVE } }, notExpired()] },
+          pagination: false,
+          depth: 0,
+          overrideAccess: true,
+          req,
+        })
+      ).docs
+    } catch {
+      throw refuse(GENERAL)
+    }
+    if (!Array.isArray(docs)) throw refuse(GENERAL)
+    const out: VetoMember[] = []
+    for (const raw of docs as Record<string, unknown>[]) {
+      const member = refOf(raw?.member)
+      const role = roleOf(s, raw?.level)
+      const id = idOf(raw?.id)
+      const status = raw?.status
+      const groupId = idOf(raw?.group)
+      if (!member || !s.memberTypes.includes(member.relationTo) || !role || id === null || (status !== 'invited' && status !== 'active') || groupId === null || String(groupId) !== String(group.id))
+        throw refuse(GENERAL)
+      out.push(Object.freeze({ id, member: Object.freeze(member), level: raw.level as string, role, status }))
+    }
+    return Object.freeze(out)
+  }
+
+  const kindKnown = (group: GroupDoc) => typeof group.kind === 'string' && s.kinds.some((k) => k.value === group.kind)
+
+  /** Writes the group's lock inside the transaction, so two changes in the same group at once collide and one is turned back. */
+  async function lockGroup(req: PayloadRequest, group: GroupDoc, quietChange = false) {
+    await needTransaction(req, s)
+    // A group the plugin can't read in full can't be judged, and the group can't be saved either. Refuse before writing, and for a
+    // signed-in level change give the same plain 403 a veto refusal gives.
+    if (!kindKnown(group)) throw quietChange ? new Forbidden(req.t) : refuse(GENERAL)
+    try {
+      const fresh = (await req.payload.findByID({ collection: GROUPS as never, id: group.id, depth: 0, overrideAccess: true, req })) as unknown as { lock?: number }
+      await req.payload.update({ collection: GROUPS as never, id: group.id, data: { lock: (fresh.lock ?? 0) + 1 } as never, overrideAccess: true, req })
+    } catch {
+      throw refuse('This group is changing right now. Try again in a moment.')
+    }
   }
 
   /**
@@ -209,6 +350,10 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
             else if (next.status === 'removed') asks.push(isSelf(req, before.member) ? Promise.resolve(true) : ask(opts.canRemove ?? opts.canChangeLevel, req, before, ctx))
             else return false
           }
+          // A change of expiry alone asks `canChangeExpiry`, or `canChangeLevel` when that isn't given. Within an accept or a leave
+          // the expiry is dropped later, so it isn't asked here.
+          if ('expiresAt' in next && !sameTime(next.expiresAt, before.expiresAt) && !(next.status !== undefined && next.status !== before.status))
+            asks.push(ask(opts.canChangeExpiry ?? opts.canChangeLevel, req, before, { ...ctx, to: before.level }))
           if (!asks.length) return ask(opts.canChangeLevel, req, before, { ...ctx, to: before.level })
           return (await Promise.all(asks)).every(Boolean)
         } catch {
@@ -226,7 +371,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           // Owners and Managers see every row in their groups. A Viewer sees only the Owners and Managers, and their own row.
           const base = {
             or: [
-              whereRefs(refs),
+              { and: [whereRefs(refs), notExpired()] },
               ...(staffed.length ? [{ group: { in: staffed } }] : []),
               ...(viewed.length ? [{ and: [{ group: { in: viewed } }, { level: { in: [s.levels.owner.value, s.levels.manager.value] } }, { status: { equals: 'active' } }] }] : []),
             ],
@@ -280,6 +425,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
       { name: 'invitedBy', type: 'relationship', relationTo: s.users, admin: { readOnly: true }, access: { read: staffOnly } },
       { name: 'acceptedAt', type: 'date', admin: { readOnly: true } },
       { name: 'removedAt', type: 'date', admin: { readOnly: true } },
+      { name: 'expiresAt', type: 'date', index: true, admin: { description: 'After this moment the membership gives nothing. Empty means it never expires. An Owner can’t have one.' } },
       { name: 'removedBy', type: 'relationship', relationTo: s.users, admin: { readOnly: true }, access: { read: staffOnly } },
       { name: 'notes', type: 'textarea', maxLength: 500, access: { read: staffOnly }, admin: { description: 'Seen by the group’s Owners and Managers only.' } },
       // Makes a second live membership for the same group and member fail in the database, not just in a check.
@@ -313,6 +459,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
             if (!group) throw refuse('Unknown group.')
             const ref = refOf(data.member)
             if (!ref || !s.memberTypes.includes(ref.relationTo)) throw refuse('Unknown member.')
+            if (s.erasure && sameRef(s.erasure.placeholder, ref)) throw refuse(GENERAL)
             if (!roleOf(s, data.level)) throw refuse('Unknown level.')
             const asker = by(req)
             const owner = refOf(group.owner)
@@ -330,6 +477,13 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
               }
               if (!staff) delete data.notes
             }
+            if (data.expiresAt === undefined || data.expiresAt === null) data.expiresAt = null
+            else {
+              const when = toTime(data.expiresAt)
+              if (!Number.isFinite(when) || when <= Date.now()) throw refuse('An expiry has to be in the future.')
+              if (data.level === s.levels.owner.value) throw refuse('An Owner can’t have an expiry. Clear it first.')
+              data.expiresAt = new Date(when).toISOString()
+            }
             data.group = group.id
             data.member = ref
             data.status = founding ? 'active' : 'invited'
@@ -342,6 +496,8 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
             // An organization founding a group, or joining by a signed-in person's hand, is never refused for a person behind it: that
             // person is left out of it instead, so the acting adult sees the same result whoever is behind the organization.
             data.vetoedPeople = []
+            // With a veto that reads the group's members, every change in the group takes its lock first, so a guardian leaving can't race a minor accepting.
+            if (typeof opts.refuseMember === 'function') await lockGroup(req, group)
             if (founding || !signedIn(req, s)) data.vetoedPeople = await vetoed(req, group, ref, data.level, 'invite', !!signedIn(req, s))
             const dup = await req.payload.find({
               collection: MEMBERS as never,
@@ -398,6 +554,49 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           if (!['invited', 'active', 'removed'].includes(status)) throw refuse('Unknown status.')
           const levelChanged = level !== before.level
           const statusChanged = status !== before.status
+          // The expiry. Whoever isn't an Owner or Manager, and anyone accepting or leaving, can't write it: it is dropped, as notes are.
+          if ('expiresAt' in data) {
+            const next = data.expiresAt === null || data.expiresAt === undefined ? null : toTime(data.expiresAt)
+            if (next !== null && !Number.isFinite(next)) throw refuse('An expiry has to be in the future.')
+            if (sameTime(data.expiresAt, before.expiresAt)) delete data.expiresAt
+            else {
+              let allowed = !statusChanged
+              if (allowed && signedIn(req, s)) {
+                try {
+                  const r = await roleIn(req, before.group)
+                  allowed = r === 'owner' || r === 'manager'
+                } catch {
+                  allowed = false
+                }
+              }
+              if (!allowed) delete data.expiresAt
+              else {
+                if (before.status === 'removed') throw refuse('A removed member is final. Invite them again.')
+                if (next !== null && next <= Date.now()) throw refuse('An expiry has to be in the future.')
+                data.expiresAt = next === null ? null : new Date(next).toISOString()
+              }
+            }
+          }
+          const expiryNow = 'expiresAt' in data ? data.expiresAt : before.expiresAt
+          if (status !== 'removed' && before.status !== 'removed' && level === s.levels.owner.value && expiryNow && ('expiresAt' in data || levelChanged))
+            throw refuse('An Owner can’t have an expiry. Clear it first.')
+          // Giving an expired active row a new expiry (or none) brings its access back, so it is a new grant and the veto is asked again.
+          if (!statusChanged && before.status === 'active' && 'expiresAt' in data && before.expiresAt && toTime(before.expiresAt) <= Date.now()) {
+            const regroup = await loadGroup(req, before.group)
+            if (!regroup) throw refuse('Unknown group.')
+            if (typeof opts.refuseMember === 'function') await lockGroup(req, regroup, !!signedIn(req, s))
+            if (!signedIn(req, s)) await vetoed(req, regroup, before.member, level, 'accept', false, before.id as string | number)
+            else {
+              try {
+                const now = await vetoed(req, regroup, before.member, level, 'accept', true, before.id as string | number)
+                const kept = Array.isArray(originalDoc.vetoedPeople) ? (originalDoc.vetoedPeople as unknown[]).map(String) : []
+                const all = [...new Set([...kept, ...now])]
+                if (all.length !== kept.length) data.vetoedPeople = all
+              } catch {
+                throw new Forbidden(req.t)
+              }
+            }
+          }
           if (!levelChanged && !statusChanged) return data
           if (before.status === 'removed') throw refuse('A removed member is final. Invite them again.')
           if (status === 'removed' && levelChanged) throw refuse('Change the level and remove in separate steps.')
@@ -408,28 +607,30 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           const asker = by(req)
           const wasOwner = before.status === 'active' && before.level === s.levels.owner.value
           if (wasOwner && (status === 'removed' || level !== before.level)) await keepAnOwner(req, group, before.id as string | number)
+          else if (typeof opts.refuseMember === 'function') await lockGroup(req, group, levelChanged && !!signedIn(req, s) && before.status === 'active')
           const after = { ...before, ...normalize({ ...originalDoc, ...data }), level, status }
           if (status === 'removed') {
             data.liveKey = `ended:${String(originalDoc.id)}`
             data.removedAt = now
             data.removedBy = asker
-            await run(opts.audit?.beforeRemove, { event: 'remove', phase: 'before', membership: after, previous: before, by: asker, req }, true)
+            await run(opts.audit?.beforeRemove, { event: expiring.get(req)?.has(String(originalDoc.id)) ? 'expire' : 'remove', phase: 'before', membership: after, previous: before, by: asker, req }, true)
             return data
           }
           if (status === 'active' && statusChanged) {
+            if (before.expiresAt && toTime(before.expiresAt) <= Date.now()) throw refuse('This invitation has expired.')
             data.acceptedAt = now
-            data.vetoedPeople = await vetoed(req, group, before.member, level, 'accept', !!signedIn(req, s))
+            data.vetoedPeople = await vetoed(req, group, before.member, level, 'accept', !!signedIn(req, s), before.id as string | number)
             await run(opts.audit?.beforeAccept, { event: 'accept', phase: 'before', membership: after, previous: before, by: asker, req }, true)
           }
           if (levelChanged) {
             // A signed-in person changing someone's level isn't told why the veto refused: it would answer for any account. On an
             // invited row the veto isn't asked at all, and acceptance decides. Server code still sees the reason.
-            if (!signedIn(req, s)) await vetoed(req, group, before.member, level, 'change-level')
+            if (!signedIn(req, s)) await vetoed(req, group, before.member, level, 'change-level', false, before.id as string | number)
             else if (before.status === 'active') {
               // Quiet: a person behind an organization who is newly refused is left out, and the change goes ahead, so the Owner
               // gets the same answer whoever is behind it. Only a refusal of the member itself (or a broken peopleOf) is the plain 403.
               try {
-                const now = await vetoed(req, group, before.member, level, 'change-level', true)
+                const now = await vetoed(req, group, before.member, level, 'change-level', true, before.id as string | number)
                 const kept = Array.isArray(originalDoc.vetoedPeople) ? (originalDoc.vetoedPeople as unknown[]).map(String) : []
                 const all = [...new Set([...kept, ...now])]
                 if (all.length !== kept.length) data.vetoedPeople = all
@@ -446,6 +647,8 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
         async ({ doc, previousDoc, operation, req }) => {
           const membership = normalize(doc)
           const asker = by(req)
+          clearMemberships(req)
+          const isOwner = (m: ShareMember) => m.status === 'active' && m.level === s.levels.owner.value
           // The history row is written in the same transaction, so a change without its record is rolled back.
           const note = async (event: string, previous?: ShareMember) => {
             const ref = membership.member
@@ -470,18 +673,28 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           if (operation === 'create') {
             await note('invite')
             await run(opts.audit?.afterInvite, { event: 'invite', phase: 'after', membership, by: asker, req }, false)
+            if (isOwner(membership)) await ownerChanged(req, s, membership.group, { added: [membership.member], removed: [], cause: 'found' })
             return doc
           }
           if (!previousDoc) return doc
           const previous = normalize(previousDoc)
+          const expiry = membership.status === 'removed' && !!expiring.get(req)?.has(String(doc.id))
           if (previous.status !== membership.status) {
-            await note(membership.status === 'removed' ? 'remove' : 'accept', previous)
-            if (membership.status === 'removed') await run(opts.audit?.afterRemove, { event: 'remove', phase: 'after', membership, previous, by: asker, req }, false)
+            await note(membership.status === 'removed' ? (expiry ? 'expire' : 'remove') : 'accept', previous)
+            if (membership.status === 'removed') await run(opts.audit?.afterRemove, { event: expiry ? 'expire' : 'remove', phase: 'after', membership, previous, by: asker, req }, false)
             else if (membership.status === 'active') await run(opts.audit?.afterAccept, { event: 'accept', phase: 'after', membership, previous, by: asker, req }, false)
           }
           if (previous.level !== membership.level && membership.status !== 'removed') {
             await note('change-level', previous)
             await run(opts.audit?.afterChangeLevel, { event: 'change-level', phase: 'after', membership, previous, by: asker, req }, false)
+          }
+          if (isOwner(previous) !== isOwner(membership)) {
+            const gained = isOwner(membership)
+            await ownerChanged(req, s, membership.group, {
+              added: gained ? [membership.member] : [],
+              removed: gained ? [] : [membership.member],
+              cause: gained ? (previous.status === 'invited' ? 'accept' : 'change-level') : membership.status === 'removed' ? (expiry ? 'expire' : 'remove') : 'change-level',
+            })
           }
           return doc
         },
@@ -521,7 +734,7 @@ export function eventsCollection(s: ResolvedSharing, opts: SharingOptions): Coll
       { name: 'membership', type: 'relationship', relationTo: MEMBERS, required: true, index: true },
       { name: 'memberType', type: 'text', required: true },
       { name: 'memberId', type: 'text', required: true },
-      { name: 'event', type: 'select', required: true, options: ['invite', 'accept', 'change-level', 'remove'] },
+      { name: 'event', type: 'select', required: true, options: ['invite', 'accept', 'change-level', 'remove', 'erase', 'expire'] },
       { name: 'level', type: 'text' },
       { name: 'previousLevel', type: 'text' },
       { name: 'status', type: 'text' },

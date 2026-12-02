@@ -1,10 +1,13 @@
 import type { Config, Plugin } from 'payload'
 
 import { groupsCollection } from './groups.js'
+import { erasuresCollection, isMadeEraser } from './erasure.js'
 import { eventsCollection, membersCollection } from './members.js'
 import { assertPlacements } from './share-group-field.js'
-import type { ResolvedSharing, Role, SharingOptions } from './types.js'
+import { EVENTS, GROUPS, MEMBERS, type ResolvedSharing, type Role, type SharingOptions } from './types.js'
 
+export { sharingEraser } from './erasure.js'
+export { pruneExpired, recheckAllOrganizations, recheckOrganization, sharingBatch } from './lifecycle.js'
 export {
   canEdit,
   canView,
@@ -14,6 +17,7 @@ export {
   roleIn,
   sharedWhere,
   type HelperOptions,
+  type ThroughOptions,
   type Membership,
 } from './helpers.js'
 export { shareGroupField } from './share-group-field.js'
@@ -88,6 +92,24 @@ export const sharing =
       identities: options.identities,
       peopleOf: options.peopleOf,
       needsTransactions: options.allowWithoutTransactions !== true,
+      erasure: null,
+      cacheMemberships: options.cacheMemberships !== false,
+      onOwnerChange: options.onOwnerChange,
+    }
+    if (options.cacheMemberships !== undefined && typeof options.cacheMemberships !== 'boolean')
+      throw new Error('payload-plugin-sharing: `cacheMemberships` must be true or false')
+    if (options.onOwnerChange !== undefined && typeof options.onOwnerChange !== 'function')
+      throw new Error('payload-plugin-sharing: `onOwnerChange` must be a function')
+    if (options.canChangeExpiry !== undefined && typeof options.canChangeExpiry !== 'function')
+      throw new Error('payload-plugin-sharing: `canChangeExpiry` must be a function')
+    const erasure = options.erasure as unknown
+    if (erasure !== undefined && erasure !== false) {
+      const e = erasure as { eraser?: unknown; placeholder?: { relationTo?: unknown; value?: unknown } } | null
+      const p = e?.placeholder
+      const okValue = typeof p?.value === 'number' || (typeof p?.value === 'string' && p.value !== '')
+      if (!e || typeof e !== 'object' || !isMadeEraser(e.eraser) || !p || p.relationTo !== users || !okValue)
+        throw new Error('payload-plugin-sharing: `erasure` needs `eraser: sharingEraser()` and a `placeholder` user ({ relationTo, value }) in the users collection, or exactly `false`')
+      resolved.erasure = { eraser: e.eraser, placeholder: { relationTo: users, value: p!.value as string | number } }
     }
     assertPlacements(config)
     const before = config.onInit
@@ -99,7 +121,17 @@ export const sharing =
         // Again on the finished config, for fields that plugins after this one added or moved.
         assertPlacements(payload.config as unknown as Config)
         await assertTransactions(payload, { allowWithoutTransactions: options.allowWithoutTransactions })
+        if (resolved.erasure) {
+          const on = (payload.config.collections ?? []).filter((c) => [GROUPS, MEMBERS, EVENTS].includes(c.slug) && c.versions)
+          if (on.length) throw new Error('payload-plugin-sharing: erasure can’t work with `versions` turned on for the sharing collections, because old versions would keep what erasure removes. Turn versions off for them.')
+        }
       },
-      collections: [...(config.collections ?? []), groupsCollection(resolved, options), membersCollection(resolved, options), eventsCollection(resolved, options)],
+      collections: [
+        ...(config.collections ?? []),
+        groupsCollection(resolved, options),
+        membersCollection(resolved, options),
+        eventsCollection(resolved, options),
+        ...(resolved.erasure ? [erasuresCollection(resolved, options)] : []),
+      ],
     }
   }

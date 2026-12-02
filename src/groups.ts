@@ -6,7 +6,7 @@ import {
   type PayloadRequest,
 } from 'payload'
 
-import { groupIdsFor, identitiesOf, idOf, refOf, sameRef, signedIn } from './helpers.js'
+import { clearMemberships, groupIdsFor, identitiesOf, idOf, refOf, sameRef, signedIn } from './helpers.js'
 import { GROUPS, MEMBERS, type ResolvedSharing, type ShareGroup, type SharingOptions } from './types.js'
 
 export const refuse = (message: string) => new APIError(message, 403, undefined, true)
@@ -166,7 +166,7 @@ export function groupsCollection(s: ResolvedSharing, opts: SharingOptions): Coll
               if (!user) throw refuse('A group needs an owner.')
               owner = { relationTo: s.users, value: user.id }
             }
-            if (!memberTypes.includes(owner.relationTo)) throw refuse('That kind of owner isn’t allowed.')
+            if (!memberTypes.includes(owner.relationTo) || (s.erasure && sameRef(s.erasure.placeholder, owner))) throw refuse('That kind of owner isn’t allowed.')
             data.owner = owner
             data.lock = 0
             return data
@@ -183,6 +183,7 @@ export function groupsCollection(s: ResolvedSharing, opts: SharingOptions): Coll
       ],
       afterChange: [
         async ({ doc, operation, req }) => {
+          clearMemberships(req)
           if (operation !== 'create') return doc
           const owner = refOf(doc.owner)!
           // The founding Owner joins in the same transaction. If that is vetoed, the group isn't made.
