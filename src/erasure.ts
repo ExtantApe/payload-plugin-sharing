@@ -79,10 +79,10 @@ async function erase(self: SharingEraser, args: EraseArgs): Promise<EraseResult>
   // Writes. Everything below goes through the adapter, which runs no collection hooks and no access, so the append-only and
   // fixed-field rules stay as they are for every other path, and no host audit hook (whose payload would carry the identity) runs.
   const repeat = await db.findOne({ collection: ERASURES, where: { requestId: { equals: requestId } }, req })
-  // A one-way, keyed hash of the user's id (never the id), so a repeat can be told apart from a reused requestId for someone else.
+  // A keyed hash of the user's id (never the id), so a repeat can be told apart from a reused requestId for someone else.
   const who = createHmac('sha256', String(req.payload.secret)).update(JSON.stringify([user.relationTo, U])).digest('hex')
   if (repeat) {
-    if (repeat.userHash !== who) throw denied('That requestId was used for a different user. Use a new one, nothing was changed.')
+    if (repeat.userHash !== who) throw denied('That requestId was used for a different user, or your Payload secret has changed since it was used. Use a new one, nothing was changed.')
     return { erasureId: repeat.id, repeated: true, memberships: Number(repeat.memberships) || 0, ended: Number(repeat.ended) || 0, events: Number(repeat.events) || 0 }
   }
 
