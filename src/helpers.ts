@@ -35,8 +35,8 @@ export const signedIn = (req: PayloadRequest, s: ResolvedSharing) => {
 }
 
 // Per-request caches live here, keyed by the request object, never in `req.context`, which the host can write.
-const peopleCaches = new WeakMap<PayloadRequest, Map<string, Promise<MemberRef[] | null>>>()
 const CACHE_MS = 10_000
+const peopleCaches = new WeakMap<PayloadRequest, { at: number; map: Map<string, Promise<MemberRef[] | null>> }>()
 const membershipCaches = new WeakMap<PayloadRequest, { key: string; at: number; rows: Promise<Membership[]> }>()
 
 /** Forget what was kept for this request: its memberships, after anything that can change them. */
@@ -46,8 +46,9 @@ export const clearMemberships = (req: PayloadRequest) => {
 
 /** Whether `peopleOf` lists the user for the organization. Asked once per organization per request. A throw is a no. */
 async function listsUser(req: PayloadRequest, s: ResolvedSharing, org: MemberRef, userId: string | number): Promise<boolean> {
-  let cache = peopleCaches.get(req)
-  if (!cache) peopleCaches.set(req, (cache = new Map()))
+  let kept = peopleCaches.get(req)
+  if (!kept || Date.now() - kept.at >= CACHE_MS) peopleCaches.set(req, (kept = { at: Date.now(), map: new Map() }))
+  const cache = kept.map
   const key = JSON.stringify([org.relationTo, String(org.value)])
   if (!cache.has(key)) {
     cache.set(
