@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-02: security review fixes (K970)
+
+- Promises: an expired member never satisfies a veto rule; one organization that can't be judged doesn't stop the hourly recheck; one erasure `requestId` can't skip a second user; reviving an expired row asks the veto; a rolled-back batch leaves no stale cache.
+- Covered: `test/review-fixes.test.ts` (15 tests): expired guardian refused, unexpired guardian allowed, expired rows missing from `members`; extending or clearing an expired row asked and refused, allowed when the veto allows, no ask for an unexpired row; a deleted organization skipped with the live one after it still rechecked, across pages and in one call, and the single recheck still throwing; a reused `requestId` refused for another user and rolled back, same-user repeat, no readable id in `share-erasures`; a rolled-back batch and the `peopleOf` cache expiry. Nine of them fail on the code before the fixes.
+- Gaps skipped (and why): a Payload `secret` changed between an erasure and its repeat (the repeat is refused, the safe side; nothing to check beyond that).
+
 ## 2026-12-02: erasure, nested access, owner hook, expiry, rechecks, batch and cache (K970)
 
 - Promises: erasure runs once per request, only from server code in a transaction, refuses the last Owner and anything it can't read, and leaves no identity in the plugin's collections; `through` follows one hop and closes on any odd setup; the owner hook sees every change of Owners and a throw rolls the change back; an expired membership gives nothing and an Owner can't have an expiry; a recheck changes nothing when the veto or `peopleOf` breaks and never has a cut-off mode; a batch commits whole or not at all; the cache stays inside one request and never keeps a failed read.
