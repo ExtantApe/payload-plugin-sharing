@@ -16,7 +16,7 @@ let group: { id: string | number }
 
 const GENERAL = 'This person can’t be added to this group.'
 /** The calls that read the group's members for the veto: the plugin's own query, with a group and a status filter and nothing else. */
-const isMembersQuery = (a: { collection?: string; where?: { and?: Record<string, unknown>[] } }) => a.collection === 'share-members' && a.where?.and?.length === 2 && !!a.where.and[1]?.status
+const isMembersQuery = (a: { collection?: string; where?: { and?: Record<string, unknown>[] } }) => a.collection === 'share-members' && a.where?.and?.length === 3 && !!a.where.and[1]?.status
 
 beforeAll(async () => {
   site = await startSite({

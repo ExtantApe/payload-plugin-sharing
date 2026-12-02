@@ -223,12 +223,12 @@ describe('what it changes', () => {
     expect((await payload.find({ collection: 'users', where: { id: { equals: cat.id } }, overrideAccess: true })).totalDocs).toBe(1)
   })
 
-  it('keeps the erasure record free of names: only a request id and counts', async () => {
+  it('keeps the erasure record free of names: only a request id, a one-way hash and counts', async () => {
     await t.join(group, ann, cat, 'viewer')
     await eraseAndDrop(cat, 'ticket-42')
     const [rec] = await t.raw('share-erasures')
     const keys = Object.keys(JSON.parse(rec!)).sort()
-    expect(keys).toEqual(['__v', '_id', 'createdAt', 'ended', 'events', 'memberships', 'requestId', 'updatedAt'].filter((k) => keys.includes(k)))
+    expect(keys).toEqual(['__v', '_id', 'createdAt', 'ended', 'events', 'memberships', 'requestId', 'updatedAt', 'userHash'].filter((k) => keys.includes(k)))
     expect(rec).not.toContain(String(cat.id))
     expect(rec).not.toContain(PH)
     expect(rec).not.toContain(String(ann.id))
