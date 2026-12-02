@@ -34,10 +34,20 @@ export const signedIn = (req: PayloadRequest, s: ResolvedSharing) => {
   return user && user.collection === s.users && idOf(user) !== null ? user : null
 }
 
+// Per-request caches live here, keyed by the request object, never in `req.context`, which the host can write.
+const peopleCaches = new WeakMap<PayloadRequest, Map<string, Promise<MemberRef[] | null>>>()
+const CACHE_MS = 10_000
+const membershipCaches = new WeakMap<PayloadRequest, { key: string; at: number; rows: Promise<Membership[]> }>()
+
+/** Forget what was kept for this request: its memberships, after anything that can change them. */
+export const clearMemberships = (req: PayloadRequest) => {
+  membershipCaches.delete(req)
+}
+
 /** Whether `peopleOf` lists the user for the organization. Asked once per organization per request. A throw is a no. */
 async function listsUser(req: PayloadRequest, s: ResolvedSharing, org: MemberRef, userId: string | number): Promise<boolean> {
-  const context = (req.context ??= {}) as Record<string, unknown>
-  const cache = (context.sharingPeople ??= new Map<string, Promise<MemberRef[] | null>>()) as Map<string, Promise<MemberRef[] | null>>
+  let cache = peopleCaches.get(req)
+  if (!cache) peopleCaches.set(req, (cache = new Map()))
   const key = JSON.stringify([org.relationTo, String(org.value)])
   if (!cache.has(key)) {
     cache.set(
@@ -62,11 +72,14 @@ async function listsUser(req: PayloadRequest, s: ResolvedSharing, org: MemberRef
 export async function identitiesOf(req: PayloadRequest, s = settings(req)): Promise<MemberRef[]> {
   const user = signedIn(req, s)
   if (!user) return []
+  // The erasure placeholder never holds access: signed in as it, or named by `identities`, it gets nothing.
+  const placeholder = s.erasure?.placeholder
+  if (placeholder && sameRef(placeholder, { relationTo: s.users, value: user.id })) return []
   const refs: MemberRef[] = [{ relationTo: s.users, value: user.id }]
   if (s.identities) {
     for (const raw of await s.identities({ req, user })) {
       const ref = refOf(raw)
-      if (!ref || !s.memberTypes.includes(ref.relationTo) || refs.some((r) => sameRef(r, ref))) continue
+      if (!ref || !s.memberTypes.includes(ref.relationTo) || refs.some((r) => sameRef(r, ref)) || (placeholder && sameRef(placeholder, ref))) continue
       // An organization counts only while the host's `peopleOf` lists this user for it. If that throws, the identity is dropped.
       if (ref.relationTo !== s.users && typeof s.peopleOf === 'function' && !(await listsUser(req, s, ref, user.id))) continue
       refs.push(ref)
@@ -83,10 +96,36 @@ export type Membership = { id: string | number; group: string | number; level: s
 /** The active memberships the signed-in user has, directly or through an identity. Throws on a read error. */
 export async function membershipsOf(req: PayloadRequest, options: { group?: string | number } = {}): Promise<Membership[]> {
   const s = settings(req)
+  const user = signedIn(req, s)
+  if (!user) return []
+  const key = `${user.collection}:${String(user.id)}`
+  let all: Promise<Membership[]>
+  const kept = s.cacheMemberships ? membershipCaches.get(req) : undefined
+  if (kept && kept.key === key && Date.now() - kept.at < CACHE_MS) all = kept.rows
+  else {
+    const rows = loadMemberships(req, s)
+    all = rows
+    if (s.cacheMemberships) {
+      const entry = { key, at: Date.now(), rows }
+      membershipCaches.set(req, entry)
+      // A failed read is not kept: the next call asks again, and fails closed again if it still fails.
+      rows.catch(() => {
+        if (membershipCaches.get(req) === entry) membershipCaches.delete(req)
+      })
+    }
+  }
+  const list = await all
+  return options.group === undefined ? list : list.filter((m) => String(m.group) === String(options.group))
+}
+
+/** The expiry clause: a row with no expiry, or one still in the future. `now` is taken once per read from the server clock. */
+export const notExpired = (now = new Date().toISOString()): Where =>
+  ({ or: [{ expiresAt: { exists: false } }, { expiresAt: { equals: null } }, { expiresAt: { greater_than: now } }] }) as unknown as Where
+
+async function loadMemberships(req: PayloadRequest, s: ResolvedSharing): Promise<Membership[]> {
   const refs = await identitiesOf(req, s)
   if (!refs.length) return []
-  const and: Where[] = [{ status: { equals: 'active' } }, whereRefs(refs)]
-  if (options.group !== undefined) and.push({ group: { equals: options.group } })
+  const and: Where[] = [{ status: { equals: 'active' } }, whereRefs(refs), notExpired()]
   const found = await req.payload.find({ collection: MEMBERS as never, where: { and }, pagination: false, depth: 0, overrideAccess: true, req })
   const out: Membership[] = []
   const me = String(signedIn(req, s)?.id ?? '')
@@ -120,16 +159,48 @@ export async function groupIdsFor(req: PayloadRequest, need: Need = 'view'): Pro
   return [...ids]
 }
 
-export type HelperOptions = { /** The field on the record that holds its group or groups. Default `shareGroup`. */ field?: string }
+/** One hop to a parent record that holds the group: `field` on `collection` is a relationship to the parent. */
+export type ThroughOptions = { /** The collection the access rule is on. */ collection: string; /** A top-level relationship field on it, with one `relationTo` and no `hasMany`. */ field: string }
+
+export type HelperOptions = {
+  /** The field that holds the group or groups. Default `shareGroup`. With `through`, it is the field on the parent collection. */
+  field?: string
+  /** For records that get their group from a parent, such as photos in an album. One hop only. */
+  through?: ThroughOptions
+}
 
 const groupsOf = (doc: unknown, field: string): (string | number)[] => {
   const v = doc && typeof doc === 'object' ? (doc as Record<string, unknown>)[field] : null
   return (Array.isArray(v) ? v : [v]).map(idOf).filter((x): x is string | number => x !== null)
 }
 
-async function can(req: PayloadRequest, doc: unknown, need: Need, field: string): Promise<boolean> {
+type Hop = { parent: string; field: string; through: ThroughOptions }
+
+/** The parent collection `through` leads to, or null when it can't be trusted. Checked against the live config on every call. */
+function hopOf(req: PayloadRequest, options: HelperOptions): Hop | null {
+  const t = options.through as (ThroughOptions & { through?: unknown }) | undefined
+  if (!t || typeof t !== 'object' || typeof t.collection !== 'string' || typeof t.field !== 'string' || 'through' in t) return null
+  const field = options.field ?? 'shareGroup'
+  const child = req.payload.collections[t.collection as never] as { config?: { fields?: Record<string, unknown>[] } } | undefined
+  const link = child?.config?.fields?.find((f) => f.name === t.field && f.type === 'relationship') as { relationTo?: unknown; hasMany?: unknown; localized?: unknown } | undefined
+  if (!link || typeof link.relationTo !== 'string' || link.hasMany || link.localized) return null
+  const parent = req.payload.collections[link.relationTo as never] as { config?: { fields?: { name?: string; custom?: Record<string, unknown> }[] } } | undefined
+  if (!parent?.config?.fields?.some((f) => f.name === field && f.custom?.sharingGroupField)) return null
+  return { parent: link.relationTo, field, through: t }
+}
+
+async function can(req: PayloadRequest, doc: unknown, need: Need, options: HelperOptions): Promise<boolean> {
   try {
-    const groups = groupsOf(doc, field)
+    let groups: (string | number)[]
+    if (options.through !== undefined) {
+      const hop = hopOf(req, options)
+      if (!hop) return false
+      const parentId = idOf(doc && typeof doc === 'object' ? (doc as Record<string, unknown>)[hop.through.field] : null)
+      if (parentId === null) return false
+      const parent = await req.payload.findByID({ collection: hop.parent as never, id: parentId, depth: 0, overrideAccess: true, req }).catch(() => null)
+      if (!parent) return false
+      groups = groupsOf(parent, hop.field)
+    } else groups = groupsOf(doc, options.field ?? 'shareGroup')
     if (!groups.length) return false
     const mine = new Set((await groupIdsFor(req, need)).map(String))
     return groups.some((g) => mine.has(String(g)))
@@ -139,19 +210,25 @@ async function can(req: PayloadRequest, doc: unknown, need: Need, field: string)
 }
 
 /** Whether the signed-in user may see a record, because they are active in one of its groups. Any error is false. */
-export const canView = (req: PayloadRequest, doc: unknown, options: HelperOptions = {}) => can(req, doc, 'view', options.field ?? 'shareGroup')
+export const canView = (req: PayloadRequest, doc: unknown, options: HelperOptions = {}) => can(req, doc, 'view', options)
 
 /** Whether the signed-in user may edit a record: Owner or Manager in one of its groups. Any error is false. */
-export const canEdit = (req: PayloadRequest, doc: unknown, options: HelperOptions = {}) => can(req, doc, 'edit', options.field ?? 'shareGroup')
+export const canEdit = (req: PayloadRequest, doc: unknown, options: HelperOptions = {}) => can(req, doc, 'edit', options)
 
 /**
  * A `where` for the host's read or update access: the records in groups the user may view (or edit). Returns false when
- * there are none or on any error. Combine it with the host's own rules using `or`.
+ * there are none or on any error. Combine it with the host's own rules using `or`. With `through`, the records whose parent is in those groups.
  */
 export async function sharedWhere(req: PayloadRequest, options: HelperOptions & { need?: 'view' | 'edit' } = {}): Promise<Where | false> {
   try {
+    let path = options.field ?? 'shareGroup'
+    if (options.through !== undefined) {
+      const hop = hopOf(req, options)
+      if (!hop) return false
+      path = `${hop.through.field}.${hop.field}`
+    }
     const ids = await groupIdsFor(req, options.need ?? 'view')
-    return ids.length ? ({ [options.field ?? 'shareGroup']: { in: ids } } as Where) : false
+    return ids.length ? ({ [path]: { in: ids } } as Where) : false
   } catch {
     return false
   }
