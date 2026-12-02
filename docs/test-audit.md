@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-02: erasure, nested access, owner hook, expiry, rechecks, batch and cache (K970)
+
+- Promises: erasure runs once per request, only from server code in a transaction, refuses the last Owner and anything it can't read, and leaves no identity in the plugin's collections; `through` follows one hop and closes on any odd setup; the owner hook sees every change of Owners and a throw rolls the change back; an expired membership gives nothing and an Owner can't have an expiry; a recheck changes nothing when the veto or `peopleOf` breaks and never has a cut-off mode; a batch commits whole or not at all; the cache stays inside one request and never keeps a failed read.
+- Covered: `test/erasure.test.ts` (20), `test/through.test.ts` (7), `test/expiry.test.ts` (19, expiry and owner hook), `test/recheck.test.ts` (25, rechecks, batch and cache). Suite total 306 passed, 0 skipped.
+- Gaps skipped (and why): more than 100 rows per kind in one erasure (the loop is the same code as one page); a real scheduler for `pruneExpired` (host code); admin screens (no browser test).
+- Not covered yet: the erasure result counts for the `owner` change (by design, they leave it out).
+
 ## 2026-11-27: the share group field at any depth
 
 - Promises: changing a record's groups needs Owner or Manager in every group before and after, wherever the field is supported; unsupported places stop the plugin from starting; a restore that would make a change that isn't allowed is refused; writes the field can't check are refused.
