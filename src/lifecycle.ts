@@ -117,7 +117,7 @@ export async function recheckOrganization(args: { req: PayloadRequest; organizat
  * live membership, a page at a time. Pass the returned `next` back as `after` until it is null. Local only. A person who joins an
  * organization keeps the access it gives until the job next runs.
  */
-export async function recheckAllOrganizations(args: { req: PayloadRequest; after?: string; limit?: number }): Promise<{ checked: number; next: string | null }> {
+export async function recheckAllOrganizations(args: { req: PayloadRequest; after?: string; limit?: number }): Promise<{ checked: number; next: string | null; skipped: { organization: MemberRef; reason: string }[] }> {
   const { req } = args
   const s = settings(req)
   serverOnly(req)
@@ -139,9 +139,19 @@ export async function recheckAllOrganizations(args: { req: PayloadRequest; after
   }
   const ordered = [...keys.keys()].sort()
   const todo = ordered.filter((k) => args.after === undefined || k > args.after).slice(0, limit)
-  for (const k of todo) await recheckOrganization({ req, organization: keys.get(k)!, mode: 'add-only' })
+  // One organization the plugin can't judge (deleted, a veto or peopleOf that throws) must not stop the rest. It is left as it was
+  // (recheckOrganization judges every row before it writes, so a throw has written nothing), noted in `skipped`, and the cursor moves past it.
+  const skipped: { organization: MemberRef; reason: string }[] = []
+  for (const k of todo) {
+    const organization = keys.get(k)!
+    try {
+      await recheckOrganization({ req, organization, mode: 'add-only' })
+    } catch (error) {
+      skipped.push({ organization, reason: (error as { isPublic?: boolean }).isPublic ? String((error as Error).message) : 'It could not be checked.' })
+    }
+  }
   const last = todo[todo.length - 1]
-  return { checked: todo.length, next: todo.length === limit && last !== undefined && ordered.some((k) => k > last) ? last : null }
+  return { checked: todo.length, skipped, next: todo.length === limit && last !== undefined && ordered.some((k) => k > last) ? last : null }
 }
 
 /**
@@ -159,6 +169,8 @@ export async function sharingBatch<T>(req: PayloadRequest, fn: (req: PayloadRequ
     return out
   } catch (error) {
     await killTransaction(req)
+    // What the rolled-back changes made true (an acceptance, say) must not be read from the cache afterward.
+    clearMemberships(req)
     throw error
   }
 }
