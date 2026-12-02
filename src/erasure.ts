@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto'
+
 import type { CollectionConfig, PayloadRequest } from 'payload'
 
 import { checkIncoming, noTransaction, refuse } from './groups.js'
@@ -77,7 +79,10 @@ async function erase(self: SharingEraser, args: EraseArgs): Promise<EraseResult>
   // Writes. Everything below goes through the adapter, which runs no collection hooks and no access, so the append-only and
   // fixed-field rules stay as they are for every other path, and no host audit hook (whose payload would carry the identity) runs.
   const repeat = await db.findOne({ collection: ERASURES, where: { requestId: { equals: requestId } }, req })
+  // A one-way, keyed hash of the user's id (never the id), so a repeat can be told apart from a reused requestId for someone else.
+  const who = createHmac('sha256', String(req.payload.secret)).update(JSON.stringify([user.relationTo, U])).digest('hex')
   if (repeat) {
+    if (repeat.userHash !== who) throw denied('That requestId was used for a different user. Use a new one, nothing was changed.')
     return { erasureId: repeat.id, repeated: true, memberships: Number(repeat.memberships) || 0, ended: Number(repeat.ended) || 0, events: Number(repeat.events) || 0 }
   }
 
@@ -173,7 +178,7 @@ async function erase(self: SharingEraser, args: EraseArgs): Promise<EraseResult>
   }
 
   const memberships = touched.size
-  const record = await db.create({ collection: ERASURES, data: { requestId, memberships, ended, events, createdAt: now, updatedAt: now }, req })
+  const record = await db.create({ collection: ERASURES, data: { requestId, userHash: who, memberships, ended, events, createdAt: now, updatedAt: now }, req })
   clearMemberships(req)
 
   // Owners who were erased leave their groups: tell the host, with the placeholder standing in.
@@ -240,6 +245,7 @@ export function erasuresCollection(s: ResolvedSharing, opts: SharingOptions): Co
     access: { create: () => false, read: () => false, update: () => false, delete: () => false },
     fields: [
       { name: 'requestId', type: 'text', required: true, unique: true, index: true },
+      { name: 'userHash', type: 'text', admin: { hidden: true } },
       { name: 'memberships', type: 'number', required: true },
       { name: 'ended', type: 'number', required: true },
       { name: 'events', type: 'number', required: true },
