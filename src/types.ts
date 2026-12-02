@@ -85,7 +85,28 @@ export type RefuseArgs = {
    * `peopleOf` lists behind it, with `subject` the person and `via` the organization.
    */
   via?: MemberRef
+  /** The group's kind, the same value as `group.kind`, checked against the configured kinds. */
+  kind: string
+  /**
+   * Every invited and active membership of the group as it stands in this transaction, before this change. Removed rows
+   * are not included. An organization is listed as the organization; the people behind it are not expanded, and its
+   * left-out list is not included. Frozen.
+   */
+  members: ReadonlyArray<VetoMember>
+  /** The row being judged, or null when the change creates it (founding, or an invitation from server code). */
+  membershipId: string | number | null
 }
+
+/** A live membership of the group, as the veto sees it. Frozen. */
+export type VetoMember = Readonly<{
+  /** The membership row id. */
+  id: string | number
+  member: Readonly<MemberRef>
+  /** The stored level value. */
+  level: string
+  role: Role
+  status: 'invited' | 'active'
+}>
 
 export type RefuseMember = (args: RefuseArgs) => string | null | undefined | Promise<string | null | undefined>
 

@@ -17,6 +17,7 @@ import {
   type ShareGroup,
   type ShareMember,
   type SharingOptions,
+  type VetoMember,
 } from './types.js'
 
 const GENERAL = 'This person can’t be added to this group.'
@@ -105,17 +106,28 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
    * The host's veto. Only `null` or nothing goes ahead. With `quiet`, a person behind an organization who is refused is left out
    * instead of stopping the organization: their ids come back, and the reason is never kept or shown.
    */
-  async function vetoed(req: PayloadRequest, group: GroupDoc, ref: MemberRef, level: string, action: 'invite' | 'accept' | 'change-level', quiet = false): Promise<string[]> {
+  async function vetoed(
+    req: PayloadRequest,
+    group: GroupDoc,
+    ref: MemberRef,
+    level: string,
+    action: 'invite' | 'accept' | 'change-level',
+    quiet = false,
+    membershipId: string | number | null = null,
+  ): Promise<string[]> {
     const veto = opts.refuseMember
     const left: string[] = []
     if (!veto) return left
     const actor = signedIn(req, s) as RefuseArgs['actor']
+    // Read once per round and handed, frozen, to every call below. If it can't be read in full, the veto isn't asked and the change is refused.
+    const members = await liveMembers(req, group)
+    const kind = group.kind
     const ask1 = async (target: MemberRef, via?: MemberRef) => {
       const subject = await req.payload.findByID({ collection: target.relationTo as never, id: target.value, depth: 0, overrideAccess: true, req }).catch(() => null)
       if (!subject) throw refuse(GENERAL)
       let why: unknown
       try {
-        why = await veto({ req, group, subject: subject as never, ref: target, level, action, actor, via })
+        why = await veto({ req, group, subject: subject as never, ref: target, level, action, actor, via, kind, members, membershipId })
       } catch {
         throw refuse(GENERAL)
       }
@@ -146,6 +158,58 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
       }
     }
     return left
+  }
+
+  /**
+   * Every invited and active membership of the group, frozen. Fails closed: a group kind that isn't configured, a read that
+   * throws, or any row the plugin can't read in full refuses the change, and the veto never sees a partial list.
+   */
+  async function liveMembers(req: PayloadRequest, group: GroupDoc): Promise<ReadonlyArray<VetoMember>> {
+    if (!kindKnown(group)) throw refuse(GENERAL)
+    let docs: unknown
+    try {
+      docs = (
+        await req.payload.find({
+          collection: MEMBERS as never,
+          where: { and: [{ group: { equals: group.id } }, { status: { in: LIVE } }] },
+          pagination: false,
+          depth: 0,
+          overrideAccess: true,
+          req,
+        })
+      ).docs
+    } catch {
+      throw refuse(GENERAL)
+    }
+    if (!Array.isArray(docs)) throw refuse(GENERAL)
+    const out: VetoMember[] = []
+    for (const raw of docs as Record<string, unknown>[]) {
+      const member = refOf(raw?.member)
+      const role = roleOf(s, raw?.level)
+      const id = idOf(raw?.id)
+      const status = raw?.status
+      const groupId = idOf(raw?.group)
+      if (!member || !s.memberTypes.includes(member.relationTo) || !role || id === null || (status !== 'invited' && status !== 'active') || groupId === null || String(groupId) !== String(group.id))
+        throw refuse(GENERAL)
+      out.push(Object.freeze({ id, member: Object.freeze(member), level: raw.level as string, role, status }))
+    }
+    return Object.freeze(out)
+  }
+
+  const kindKnown = (group: GroupDoc) => typeof group.kind === 'string' && s.kinds.some((k) => k.value === group.kind)
+
+  /** Writes the group's lock inside the transaction, so two changes in the same group at once collide and one is turned back. */
+  async function lockGroup(req: PayloadRequest, group: GroupDoc, quietChange = false) {
+    await needTransaction(req, s)
+    // A group the plugin can't read in full can't be judged, and the group can't be saved either. Refuse before writing, and for a
+    // signed-in level change give the same plain 403 a veto refusal gives.
+    if (!kindKnown(group)) throw quietChange ? new Forbidden(req.t) : refuse(GENERAL)
+    try {
+      const fresh = (await req.payload.findByID({ collection: GROUPS as never, id: group.id, depth: 0, overrideAccess: true, req })) as unknown as { lock?: number }
+      await req.payload.update({ collection: GROUPS as never, id: group.id, data: { lock: (fresh.lock ?? 0) + 1 } as never, overrideAccess: true, req })
+    } catch {
+      throw refuse('This group is changing right now. Try again in a moment.')
+    }
   }
 
   /**
@@ -342,6 +406,8 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
             // An organization founding a group, or joining by a signed-in person's hand, is never refused for a person behind it: that
             // person is left out of it instead, so the acting adult sees the same result whoever is behind the organization.
             data.vetoedPeople = []
+            // With a veto that reads the group's members, every change in the group takes its lock first, so a guardian leaving can't race a minor accepting.
+            if (typeof opts.refuseMember === 'function') await lockGroup(req, group)
             if (founding || !signedIn(req, s)) data.vetoedPeople = await vetoed(req, group, ref, data.level, 'invite', !!signedIn(req, s))
             const dup = await req.payload.find({
               collection: MEMBERS as never,
@@ -408,6 +474,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           const asker = by(req)
           const wasOwner = before.status === 'active' && before.level === s.levels.owner.value
           if (wasOwner && (status === 'removed' || level !== before.level)) await keepAnOwner(req, group, before.id as string | number)
+          else if (typeof opts.refuseMember === 'function') await lockGroup(req, group, levelChanged && !!signedIn(req, s) && before.status === 'active')
           const after = { ...before, ...normalize({ ...originalDoc, ...data }), level, status }
           if (status === 'removed') {
             data.liveKey = `ended:${String(originalDoc.id)}`
@@ -418,18 +485,18 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           }
           if (status === 'active' && statusChanged) {
             data.acceptedAt = now
-            data.vetoedPeople = await vetoed(req, group, before.member, level, 'accept', !!signedIn(req, s))
+            data.vetoedPeople = await vetoed(req, group, before.member, level, 'accept', !!signedIn(req, s), before.id as string | number)
             await run(opts.audit?.beforeAccept, { event: 'accept', phase: 'before', membership: after, previous: before, by: asker, req }, true)
           }
           if (levelChanged) {
             // A signed-in person changing someone's level isn't told why the veto refused: it would answer for any account. On an
             // invited row the veto isn't asked at all, and acceptance decides. Server code still sees the reason.
-            if (!signedIn(req, s)) await vetoed(req, group, before.member, level, 'change-level')
+            if (!signedIn(req, s)) await vetoed(req, group, before.member, level, 'change-level', false, before.id as string | number)
             else if (before.status === 'active') {
               // Quiet: a person behind an organization who is newly refused is left out, and the change goes ahead, so the Owner
               // gets the same answer whoever is behind it. Only a refusal of the member itself (or a broken peopleOf) is the plain 403.
               try {
-                const now = await vetoed(req, group, before.member, level, 'change-level', true)
+                const now = await vetoed(req, group, before.member, level, 'change-level', true, before.id as string | number)
                 const kept = Array.isArray(originalDoc.vetoedPeople) ? (originalDoc.vetoedPeople as unknown[]).map(String) : []
                 const all = [...new Set([...kept, ...now])]
                 if (all.length !== kept.length) data.vetoedPeople = all

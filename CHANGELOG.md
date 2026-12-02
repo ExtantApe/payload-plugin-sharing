@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.3.0, in progress)
+
+- Minor rules: `refuseMember` now receives `kind`, `members` (frozen, read once per round, fail closed) and `membershipId`. With a veto set, every invite, accept, level change and removal takes the group lock first. Tested: 12 tests in the in-memory suite (arguments at each action, one read per organization round, frozen list, no private fields, fail-closed refusals, a guardian-based minors rule, a guardian leaving while a minor accepts, no query or lock write with `refuseMember: false`). Not tested: a live site.
+
 ## 0.2.0 (2026-11-27)
 
 Upgrade note. What changes for a host:
