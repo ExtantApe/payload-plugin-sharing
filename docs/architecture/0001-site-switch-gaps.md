@@ -456,8 +456,8 @@ Size: **hours**.
 - README "What it does": erasure and expiry under the rules the plugin enforces itself.
 - CHANGELOG 0.3.0 upgrade note: new `event` values (`erase`, `expire`), new `RefuseArgs['action']` value (`recheck`), new `RefuseArgs` fields, the group lock taken on every change when a veto is set, and `share-erasures` when erasure is configured. Each line ends with what was and wasn't tested.
 
-## Open questions for the owner
+## Decided by the owner (2026-12-02)
 
-1. Should erasure also replace a group's `owner` field when the erased user founded it? Proposed yes.
-2. When someone leaves a group, should the veto be asked again for the others (a guardian leaving a family group with a minor in it)? Proposed: not in 0.3.0, and the README says the host's own removal rule must handle it.
-3. Should `recheckOrganization` have a mode that cuts off everyone behind an organization when `peopleOf` fails, as an alternative to throwing? Proposed no: throwing rolls back the join that triggered it.
+1. Erasure replaces a group's `owner` field when the erased user founded it ("Yes, replace it").
+2. No new veto when someone leaves a group in 0.3.0. The README says the host's own removal rule must handle it ("No, README note").
+3. `recheckOrganization` throws when `peopleOf` fails and changes nothing. No cut-off mode ("Throw, change nothing").
