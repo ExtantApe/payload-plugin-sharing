@@ -184,7 +184,13 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
     membershipId: string | number | null,
     via?: MemberRef,
   ): Promise<string | null> {
-    const subject = await req.payload.findByID({ collection: target.relationTo as never, id: target.value, depth: 0, overrideAccess: true, req }).catch(() => null)
+    // `find`, not `findByID`: a missing record (a deleted organization) must come back empty, because Payload ends the caller's
+    // transaction when `findByID` throws, and the rest of a recheck job would run without one.
+    const subject = (
+      await req.payload
+        .find({ collection: target.relationTo as never, where: { id: { equals: target.value } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req })
+        .catch(() => null)
+    )?.docs?.[0]
     if (!subject) throw refuse(GENERAL)
     let why: unknown
     try {
@@ -232,7 +238,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
   internals.set(s, { loadGroup, recheck })
 
   /**
-   * Every invited and active membership of the group, frozen. Fails closed: a group kind that isn't configured, a read that
+   * Every invited and active membership of the group that hasn't expired, frozen. An expired row gives no access, so it can't satisfy a rule such as a guardian being present. Fails closed: a group kind that isn't configured, a read that
    * throws, or any row the plugin can't read in full refuses the change, and the veto never sees a partial list.
    */
   async function liveMembers(req: PayloadRequest, group: GroupDoc): Promise<ReadonlyArray<VetoMember>> {
@@ -242,7 +248,7 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
       docs = (
         await req.payload.find({
           collection: MEMBERS as never,
-          where: { and: [{ group: { equals: group.id } }, { status: { in: LIVE } }] },
+          where: { and: [{ group: { equals: group.id } }, { status: { in: LIVE } }, notExpired()] },
           pagination: false,
           depth: 0,
           overrideAccess: true,
@@ -574,6 +580,23 @@ export function membersCollection(s: ResolvedSharing, opts: SharingOptions): Col
           const expiryNow = 'expiresAt' in data ? data.expiresAt : before.expiresAt
           if (status !== 'removed' && before.status !== 'removed' && level === s.levels.owner.value && expiryNow && ('expiresAt' in data || levelChanged))
             throw refuse('An Owner can’t have an expiry. Clear it first.')
+          // Giving an expired active row a new expiry (or none) brings its access back, so it is a new grant and the veto is asked again.
+          if (!statusChanged && before.status === 'active' && 'expiresAt' in data && before.expiresAt && toTime(before.expiresAt) <= Date.now()) {
+            const regroup = await loadGroup(req, before.group)
+            if (!regroup) throw refuse('Unknown group.')
+            if (typeof opts.refuseMember === 'function') await lockGroup(req, regroup, !!signedIn(req, s))
+            if (!signedIn(req, s)) await vetoed(req, regroup, before.member, level, 'accept', false, before.id as string | number)
+            else {
+              try {
+                const now = await vetoed(req, regroup, before.member, level, 'accept', true, before.id as string | number)
+                const kept = Array.isArray(originalDoc.vetoedPeople) ? (originalDoc.vetoedPeople as unknown[]).map(String) : []
+                const all = [...new Set([...kept, ...now])]
+                if (all.length !== kept.length) data.vetoedPeople = all
+              } catch {
+                throw new Forbidden(req.t)
+              }
+            }
+          }
           if (!levelChanged && !statusChanged) return data
           if (before.status === 'removed') throw refuse('A removed member is final. Invite them again.')
           if (status === 'removed' && levelChanged) throw refuse('Change the level and remove in separate steps.')
