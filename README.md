@@ -2,7 +2,7 @@
 
 Sharing for Payload: people share records with other users and organizations, under access rules the host passes in.
 
-**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (321 tests: 321 passed, 0 skipped; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper (all new in the unreleased 0.3.0) have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
+**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (321 tests: 321 passed, 0 skipped; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
 
 ## What it does
 

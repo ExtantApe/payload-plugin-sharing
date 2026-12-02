@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased (0.3.0, in progress)
+## 0.3.0 (2026-12-02)
+
+Security release: yes. It adds the erasure, expiry and recheck tools and fixes how an expired member counts for a minors rule. Host action: upgrade, then add the `share-erasures` collection to your database if you set `erasure` (it appears on start), and plan for `expiresAt` on `share-members` (indexed). Alert on a non-empty `skipped` from `recheckAllOrganizations`. Erasure refuses when `versions` is on for the sharing collections. The erasure record holds a keyed hash of the user id, so it is pseudonymous and stops matching if your Payload `secret` changes. Run `payload generate:types` if you switch over history or audit events.
 
 - Minor rules: `refuseMember` now receives `kind`, `members` (frozen, read once per round, fail closed) and `membershipId`. With a veto set, every invite, accept, level change and removal takes the group lock first. Tested: 12 tests in the in-memory suite (arguments at each action, one read per organization round, frozen list, no private fields, fail-closed refusals, a guardian-based minors rule, a guardian leaving while a minor accepts, no query or lock write with `refuseMember: false`). Not tested: a live site.
 
@@ -14,7 +16,7 @@
 - README: nobody re-asks the minors veto when someone leaves a group (owner decision). Not tested, it is documentation.
 - Security review fixes. An expired member no longer counts in the `members` list the veto sees, so an expired guardian can't satisfy a minors rule. `recheckAllOrganizations` skips an organization it can't judge, lists it in the new `skipped` result (organization and a short reason) and goes on; the single `recheckOrganization` still throws. A reused erasure `requestId` for a different user is refused and changes nothing; the record keeps a keyed hash of the user's id to tell (anyone holding the Payload secret and a candidate id can check a match). Giving an expired active row a new expiry (or none) now asks the veto again, as a new grant. `sharingBatch` clears the request's membership cache when it rolls back, and the `peopleOf` cache has the same 10 second life as the membership cache. The veto's subject is read with `find`, so a deleted organization can't end the job's transaction. Tested: 15 tests in `test/review-fixes.test.ts` (nine fail on the earlier code), and the whole suite. Not tested: a live site, a secret that changes between a request and its repeat.
 
-Upgrade note for 0.3.0 (not released). The history `event` field gains `erase` and `expire`. `RefuseArgs.action` gains `recheck` and `AuditEvent.event` gains `expire`, so a switch over them needs a case. A veto now also runs for each row an organization recheck covers. With a veto set, every member change takes the group lock first. `share-erasures` exists only with `erasure` set. `share-members` gains an indexed `expiresAt`. Membership reads now hide expired rows.
+Upgrade note for 0.3.0. The history `event` field gains `erase` and `expire`. `RefuseArgs.action` gains `recheck` and `AuditEvent.event` gains `expire`, so a switch over them needs a case. A veto now also runs for each row an organization recheck covers. With a veto set, every member change takes the group lock first. `share-erasures` exists only with `erasure` set. `share-members` gains an indexed `expiresAt`. Membership reads now hide expired rows.
 
 ## 0.2.0 (2026-11-27)
 
