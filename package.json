@@ -49,6 +49,7 @@
     "payload": "^3.80.0"
   },
   "devDependencies": {
+    "@extantape/payload-plugin-invitations": "0.2.0",
     "@payloadcms/db-mongodb": "3.92.1",
     "@payloadcms/graphql": "3.92.1",
     "@types/node": "^24.0.0",
