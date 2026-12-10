@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-09: email invitations to Sharing groups
+
+- Promises: the stored offer sets the group and level, the keeper must have permission when the link is sent and when it is answered, and an accepted offer runs Sharing's normal invite and accept hooks in one transaction.
+- Covered: `test/invitations.test.ts` (11 tests awaiting execution): signed-in acceptance and history, an answer supplying Owner, invite veto, accept-only veto and rollback, duplicate membership, send denial, answer-time level denial, keeper demotion, Owner acceptance and the last-Owner rule, Owner hook refusal and rollback, and signed-out acceptance.
+- Before-fix checks to run: trusting the answer level, omitting the sender check, checking the recipient instead of the sender, and dropping the transaction. The test file names the cases these changes should break.
+- Gaps skipped (and why): email delivery and browser behavior (the harness captures the link and calls `answerOffer`), invitation codes (this recipe covers email links). Vitest and type checking require the project dependencies.
+
 ## 2026-12-02: security review fixes (K970)
 
 - Promises: an expired member never satisfies a veto rule; one organization that can't be judged doesn't stop the hourly recheck; one erasure `requestId` can't skip a second user; reviving an expired row asks the veto; a rolled-back batch leaves no stale cache.
