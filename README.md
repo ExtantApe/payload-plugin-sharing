@@ -2,7 +2,7 @@
 
 Sharing for Payload: people share records with other users and organizations, under access rules the host passes in.
 
-**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (321 tests: 321 passed, 0 skipped; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
+**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (333 passed, 0 skipped, including 12 Invitations integration tests; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
 
 ## What it does
 
@@ -107,6 +107,67 @@ await sharingBatch(req, async (r) => {
 
   If the recheck throws, the birthday is undone too.
 - `membershipsOf`, `roleIn`, `groupIdsFor`, `identitiesOf`: lower-level reads. These throw on a read error, so wrap them if you use them directly.
+
+## Inviting someone by email (with Invitations)
+
+Use Invitations 0.2.0 alongside Sharing. In Invitations, register `{ value: 'share', label: 'Share a group', relationTo: ['share-groups'] }`, add a required `shareLevel` select to `overrides.fields`, and set `grant: grantShare`. This example uses the default collection and level names and one Share offer per invitation. Set `shareLevel` when the keeper sends it. The stored offer identifies the group through its stored target, and the locked invitation supplies the level. The answer only selects offer positions.
+
+In Invitations' `canInvite`, check the signed-in keeper's right to invite at the selected level before sending. For example, use `roleIn(req, groupId)` and allow only current Owners who have your site's keeper flag. Apply the same keeper and level policy in Sharing's `canInvite`. At acceptance, the keeper-rights check below loads the stored sender afresh and asks Sharing's create access rule, which calls Sharing's `canInvite` with that keeper's current group role and the proposed membership. A denial at send prevents a link from being issued. A denial after send, including a keeper losing the role needed to manage the group, makes the offer `refused`.
+
+```ts
+import { invitations } from '@extantape/payload-plugin-invitations'
+import { sharingBatch } from '@extantape/payload-plugin-sharing'
+import type { PayloadRequest } from 'payload'
+
+type Grant = Parameters<typeof invitations>[0]['grant']
+const shareLevel = (level: unknown) => level === 'viewer' || level === 'manager' || level === 'owner'
+
+async function grantShare({ req, invitation, offer, user }: Parameters<Grant>[0]) {
+  const level = invitation.shareLevel
+  const target = offer.target
+  const sender = invitation.invitedBy
+  const keeperId = typeof sender === 'object' ? sender?.id : sender
+  if (offer.kind !== 'share' || target?.relationTo !== 'share-groups' || !shareLevel(level) || keeperId == null) {
+    throw new Error('Invalid share offer.')
+  }
+  if (await req.transactionID) throw new Error('Answer outside a transaction.')
+
+  const { payload } = req
+  await sharingBatch({ ...req }, async (batchReq) => {
+    const keeper = await payload.findByID({
+      collection: 'users', id: keeperId, depth: 0, overrideAccess: true, req: batchReq,
+    })
+    const keeperReq: PayloadRequest = { ...batchReq, user: { ...keeper, collection: 'users' } }
+    const member = { relationTo: 'users', value: user.id }
+    const data = { group: target.value, member, level }
+    // Ask Sharing's canInvite through the collection's create access as the keeper.
+    const canCreate = payload.collections['share-members']?.config.access?.create
+    if ((await canCreate?.({ req: keeperReq, data })) !== true) {
+      throw new Error('The keeper cannot invite at this level.')
+    }
+    const row = await payload.create({
+      collection: 'share-members', data, depth: 0, overrideAccess: true,
+      req: { ...batchReq, user: null },
+    })
+    if (row.status !== 'invited' || row.level !== level || String(row.group) !== String(target.value) ||
+        row.member?.relationTo !== member.relationTo || String(row.member.value) !== String(member.value)) {
+      throw new Error('The saved membership differs from the offer.')
+    }
+    const active = await payload.update({
+      collection: 'share-members', id: row.id, data: { status: 'active' },
+      overrideAccess: false, req: { ...batchReq, user: { ...user, collection: 'users' } },
+    })
+    if (active.status !== 'active' || active.level !== level) throw new Error('The offer was not activated.')
+  })
+}
+```
+
+- **Keep the answers away from keepers.** Invitations records that the person chose to accept, whether or not `grant` went through. A keeper who can read that record sees "accepted" with no membership, which tells them the veto refused this person. Leave keepers and everyone else who must not learn veto outcomes out of Invitations' `canManage`, and don't show them the answers in your own screens. The person answering is told only `refused`, with no reason.
+- Use the email link answer with no enclosing transaction. Answering inside one spends the link: the offer comes back `refused`, nothing is written and a second try gets `invalid`. The grant owns its Sharing transaction, so a failure rolls back just the grant. Invitations spends the link and returns `refused` for that offer without the reason.
+- The person must already have an account for the invited address. Signed out or signed in as that account, the update runs as the account Invitations resolved. The server create asks `refuseMember` at invite, and the update asks again at accept. A veto at either step leaves no membership row or Sharing history from the attempt.
+- An existing invited or active membership makes the grant fail. Sharing keeps its duplicate check and unique index.
+- A successful grant writes both Sharing history events. The invite event is attributed to server code, and the accept event is attributed to the recipient. Invitations keeps the sender on its own record.
+- An Owner offer adds an active Owner on acceptance and calls `onOwnerChange` with cause `accept`. If the hook throws, both Sharing writes and their history roll back. The existing Owners stay active until they leave or are changed through Sharing, and the last active Owner still cannot leave or be demoted.
 
 ## Limits
 

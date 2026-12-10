@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Documented how to grant a Sharing membership from an accepted Invitations email link using the existing access rules, hooks and transaction helper. Added 12 integration tests for the recipe.
+
 ## 0.3.0 (2026-12-02)
 
 Security release: yes. It adds the erasure, expiry and recheck tools and fixes how an expired member counts for a minors rule. Host action: upgrade, then add the `share-erasures` collection to your database if you set `erasure` (it appears on start), and plan for `expiresAt` on `share-members` (indexed). Alert on a non-empty `skipped` from `recheckAllOrganizations`. Erasure refuses when `versions` is on for the sharing collections. The erasure record holds a keyed hash of the user id, so it is pseudonymous and stops matching if your Payload `secret` changes. Run `payload generate:types` if you switch over history or audit events.

@@ -1,6 +1,6 @@
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, commitTransaction, createLocalReq, getPayload, initTransaction, killTransaction, type CollectionConfig, type Payload, type PayloadRequest } from 'payload'
+import { buildConfig, commitTransaction, createLocalReq, getPayload, initTransaction, killTransaction, type CollectionConfig, type Payload, type PayloadRequest, type Plugin } from 'payload'
 
 import { sharing, type SharingOptions } from '../src/index.js'
 
@@ -15,7 +15,7 @@ export const PW = 'correct-horse-battery'
 export type U = { id: string | number }
 export type Site = { payload: Payload; stop: () => Promise<void> }
 
-export async function startSite(over: { sharing?: Partial<SharingOptions>; collections?: CollectionConfig[]; db?: string } = {}): Promise<Site> {
+export async function startSite(over: { sharing?: Partial<SharingOptions>; collections?: CollectionConfig[]; plugins?: Plugin[]; db?: string } = {}): Promise<Site> {
   const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } })
   let payload: Payload | undefined
   try {
@@ -56,6 +56,7 @@ export async function startSite(over: { sharing?: Partial<SharingOptions>; colle
           refuseMember: () => null,
           ...over.sharing,
         }),
+        ...(over.plugins ?? []),
       ],
     })
     payload = await getPayload({ config, key: `site-${++sites}` })
