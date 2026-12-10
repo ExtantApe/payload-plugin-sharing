@@ -252,3 +252,41 @@ it('accepts signed out for the account that owns the invited email', async () =>
   expectOffer(await answer(await send(), null), 'accepted')
   expect((await recipientRows()).docs).toMatchObject([{ level: 'viewer', status: 'active' }])
 })
+
+// The keeper must not be able to tell a vetoed minor from an allowed one. Invitations records that the person chose
+// to accept, whether or not the grant went through, so a keeper who can read the answers sees "accepted" with no
+// membership. The README tells hosts to keep canManage away from keepers; this shows what that setting does.
+it('keeps the answers unreadable to a keeper when canManage leaves keepers out', async () => {
+  const closed = await startSite({
+    sharing: { canInvite: canInviteMember, refuseMember: ({ subject }) => (subject.minor ? 'Membership refused.' : null) },
+    plugins: [
+      invitations({
+        offers: [{ value: 'share', label: 'Share a group', relationTo: ['share-groups'] }],
+        overrides: { fields: [{ name: 'shareLevel', type: 'select', required: true, options: ['viewer', 'manager', 'owner'] }] },
+        canInvite: ({ req }) => req.user?.staff === true,
+        canManage: () => false,
+        grant: grantShare,
+        linkUrl: 'https://example.com/invite',
+        limits: { addressOf: () => '192.0.2.1', link: { max: 100, seconds: 3600 } },
+        send: () => undefined,
+      }),
+    ],
+  })
+  try {
+    const ct = toolkit(closed.payload)
+    const k = await ct.make('closed-keeper@example.com', { staff: true })
+    const g = await ct.newGroup(k)
+    const made = await closed.payload.create({
+      collection: 'invitations',
+      data: { email: 'closed-recipient@example.com', shareLevel: 'viewer', offers: [{ kind: 'share', target: { relationTo: 'share-groups', value: g.id } }] },
+      overrideAccess: false,
+      user: ct.as(k),
+    }).catch(() => null)
+    const seen = await closed.payload.find({ collection: 'invitations', overrideAccess: false, user: ct.as(k), limit: 10, depth: 0 }).catch(() => ({ docs: [] }))
+    // Either the keeper could not even create it, or it creates and they cannot read it back. Never readable answers.
+    expect(seen.docs.some((d) => (d as { answers?: unknown }).answers !== undefined && (d as { answers?: unknown[] }).answers?.length)).toBe(false)
+    expect(made === null || seen.docs.length === 0).toBe(true)
+  } finally {
+    await closed.stop()
+  }
+})

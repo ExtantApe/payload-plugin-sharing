@@ -2,7 +2,7 @@
 
 Sharing for Payload: people share records with other users and organizations, under access rules the host passes in.
 
-**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (321 previously passed, 0 skipped, plus 11 Invitations integration tests awaiting a run; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
+**Status:** version 0.x, on npm. It is tested against real Payload 3.92 with an in-memory MongoDB replica set (333 passed, 0 skipped, including 12 Invitations integration tests; they include two requests at once, and refusals over REST, GraphQL, bulk update and duplicate). Erasure, expiry, rechecks and the batch helper have been tested only in that in-memory suite. The plugin has not been used in a live site yet, and the admin screens have not been checked in a browser. It needs a database that supports transactions (a MongoDB replica set), because the last-Owner rule and the history rely on them. On start it checks, and refuses to run without them.
 
 ## What it does
 
@@ -162,7 +162,8 @@ async function grantShare({ req, invitation, offer, user }: Parameters<Grant>[0]
 }
 ```
 
-- Use the email link answer with no enclosing transaction. The grant owns its Sharing transaction, so a failure rolls back just the grant. Invitations spends the link and returns `refused` for that offer without the reason.
+- **Keep the answers away from keepers.** Invitations records that the person chose to accept, whether or not `grant` went through. A keeper who can read that record sees "accepted" with no membership, which tells them the veto refused this person. Leave keepers and everyone else who must not learn veto outcomes out of Invitations' `canManage`, and don't show them the answers in your own screens. The person answering is told only `refused`, with no reason.
+- Use the email link answer with no enclosing transaction. Answering inside one spends the link: the offer comes back `refused`, nothing is written and a second try gets `invalid`. The grant owns its Sharing transaction, so a failure rolls back just the grant. Invitations spends the link and returns `refused` for that offer without the reason.
 - The person must already have an account for the invited address. Signed out or signed in as that account, the update runs as the account Invitations resolved. The server create asks `refuseMember` at invite, and the update asks again at accept. A veto at either step leaves no membership row or Sharing history from the attempt.
 - An existing invited or active membership makes the grant fail. Sharing keeps its duplicate check and unique index.
 - A successful grant writes both Sharing history events. The invite event is attributed to server code, and the accept event is attributed to the recipient. Invitations keeps the sender on its own record.

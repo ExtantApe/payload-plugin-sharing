@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Documented how to grant a Sharing membership from an accepted Invitations email link using the existing access rules, hooks and transaction helper. Added 11 integration tests for the recipe.
+- Documented how to grant a Sharing membership from an accepted Invitations email link using the existing access rules, hooks and transaction helper. Added 12 integration tests for the recipe.
 
 ## 0.3.0 (2026-12-02)
 
